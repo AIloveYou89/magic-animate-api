@@ -1,153 +1,123 @@
-# MagicAnimate API - RunPod Serverless
+# MagicAnimate API: on-model fashion videos from one product photo
 
-Motion transfer API for fashion e-commerce using MagicAnimate.
+A GPU API that animates a still photo of a model with a motion reference, built for fashion
+e-commerce: one product photo becomes a short clip for a product page, a marketplace listing or
+a TikTok/Reels ad, with no video shoot.
 
-## 🚀 Quick Start
+It wraps [MagicAnimate](https://github.com/magic-research/magic-animate) (Apache 2.0) and ships
+two ways to run it: a RunPod serverless worker that scales to zero, and a FastAPI server with a
+job queue. An n8n node example shows how to plug it into a product-content workflow.
 
-### 1. Test on Google Colab (FREE)
+```
+ model photo (URL) ─┐
+                    ├──► MagicAnimate on GPU ──► MP4 clip (base64 or download)
+ motion reference ──┘     (steps, guidance, seed, fps)
+```
 
-Upload `setup_colab.ipynb` to Google Colab and run all cells.
+MagicAnimate is driven by a DensePose motion sequence. See the upstream repository for how to
+make one from an ordinary video.
 
-### 2. Deploy to RunPod Serverless
+## Two ways to run
 
-#### Step 1: Build Docker Image
+### 1. RunPod serverless (`handler.py`, `Dockerfile.runpod`)
+
 ```bash
-# Edit build_and_push.sh with your Docker Hub username
-chmod +x build_and_push.sh
+# set DOCKER_USERNAME in build_and_push.sh first
 ./build_and_push.sh
 ```
 
-#### Step 2: Create RunPod Template
+Create a RunPod serverless template with that image (about 20 GB container disk), then an
+endpoint on an RTX 4090 with min workers 0, so you pay only while a job runs. Allow up to
+10 minutes per job.
 
-1. Go to https://runpod.io/console/serverless
-2. Click "New Template"
-3. Settings:
-   - **Docker Image:** `your-username/magic-animate-api:latest`
-   - **Docker Command:** (leave empty, using CMD from Dockerfile)
-   - **Container Disk:** 20 GB
-   - **Volume Disk:** 10 GB (for models)
-   - **Env Variables:** (none needed)
+Request:
 
-#### Step 3: Deploy Endpoint
-
-1. Click "New Endpoint"
-2. Select your template
-3. Settings:
-   - **GPUs:** RTX 4090 (recommended)
-   - **Min Workers:** 0 (auto-scale)
-   - **Max Workers:** 3
-   - **Idle Timeout:** 5 seconds
-   - **Execution Timeout:** 600 seconds (10 min)
-
-#### Step 4: Test Endpoint
 ```bash
-curl -X POST https://api.runpod.ai/v2/YOUR_ENDPOINT_ID/run \
-  -H "Authorization: Bearer YOUR_API_KEY" \
+curl -X POST https://api.runpod.ai/v2/<ENDPOINT_ID>/run \
+  -H "Authorization: Bearer <RUNPOD_API_KEY>" \
   -H "Content-Type: application/json" \
   -d '{
     "input": {
       "source_image_url": "https://example.com/model.jpg",
-      "driving_video_url": "https://example.com/dance.mp4",
+      "driving_video_url": "https://example.com/motion.mp4",
       "steps": 25,
       "guidance_scale": 7.5,
+      "seed": 42,
       "fps": 8
     }
   }'
 ```
 
-Response:
-```json
-{
-  "id": "job-id",
-  "status": "IN_QUEUE"
-}
-```
+Poll `GET /v2/<ENDPOINT_ID>/status/<job-id>`. The finished job returns
+`{"video_base64": "...", "fps": 8, "format": "mp4"}`.
 
-Check status:
+### 2. FastAPI server (`app.py`, `Dockerfile`)
+
 ```bash
-curl https://api.runpod.ai/v2/YOUR_ENDPOINT_ID/status/job-id \
-  -H "Authorization: Bearer YOUR_API_KEY"
+docker build -t magic-animate-api .
+docker run --gpus all -p 8000:8000 magic-animate-api
 ```
 
-## 💰 Cost Estimation
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/animate` | Start a job (same fields as above) and get a `job_id` |
+| GET | `/status/{job_id}` | Job state and error, if any |
+| GET | `/download/{job_id}` | Download the finished MP4 |
+| GET | `/health` | Server status and number of running jobs |
 
-### Economy Mode (15 steps, 6fps):
-- Inference time: ~20s on RTX 4090
-- Cost: ~$0.005/video
+Jobs are kept in memory; use Redis or a database for production.
 
-### Quality Mode (25 steps, 8fps):
-- Inference time: ~40s on RTX 4090
-- Cost: ~$0.010/video
+## Settings
 
-## 📊 n8n Integration
+| Field | Default | Effect |
+|---|---|---|
+| `steps` | 25 | Denoising steps (15 to 40). Fewer is faster, more is cleaner. |
+| `guidance_scale` | 7.5 | How closely the output follows the inputs (5 to 15). |
+| `seed` | 42 | Same seed and inputs give the same clip. |
+| `fps` | 8 | Frame rate of the output clip. |
+
+Up to 16 frames of motion are used per clip, and the source image is resized to 512 x 768.
+
+Rough cost on a RunPod RTX 4090, from early tests: about 20 seconds per clip at 15 steps and
+6 fps, about 40 seconds at 25 steps and 8 fps, which is around one US cent per clip or less.
+
+## n8n integration
+
+Call the endpoint from an n8n **HTTP Request** node, for example after a new product is added:
+
 ```json
 {
-  "nodes": [
-    {
-      "parameters": {
-        "url": "https://api.runpod.ai/v2/YOUR_ENDPOINT_ID/run",
-        "authentication": "genericCredentialType",
-        "genericAuthType": "httpHeaderAuth",
-        "method": "POST",
-        "jsonParameters": true,
-        "bodyParametersJson": "={{ JSON.stringify({\n  input: {\n    source_image_url: $json.model_image,\n    driving_video_url: $json.reference_video,\n    steps: 20,\n    guidance_scale: 7.5\n  }\n}) }}"
-      },
-      "name": "RunPod Submit Job",
-      "type": "n8n-nodes-base.httpRequest"
-    }
-  ]
+  "parameters": {
+    "url": "https://api.runpod.ai/v2/<ENDPOINT_ID>/run",
+    "method": "POST",
+    "authentication": "genericCredentialType",
+    "genericAuthType": "httpHeaderAuth",
+    "jsonParameters": true,
+    "bodyParametersJson": "={{ JSON.stringify({ input: { source_image_url: $json.model_image, driving_video_url: $json.reference_video, steps: 20, guidance_scale: 7.5 } }) }}"
+  },
+  "name": "RunPod Submit Job",
+  "type": "n8n-nodes-base.httpRequest"
 }
 ```
 
-## 🔧 Troubleshooting
+## Troubleshooting
 
-### Issue: "CUDA out of memory"
-**Solution:** Reduce `steps` or use smaller video
+- **CUDA out of memory:** lower `steps` or use a shorter motion reference.
+- **Download timeout:** host the inputs on a faster CDN.
+- **Soft or blurry output:** raise `steps` to 25 to 30, `guidance_scale` to 7.5 to 8.5, and use a
+  sharper, higher-resolution source photo.
 
-### Issue: "Download timeout"
-**Solution:** Increase timeout or host images on faster CDN
+## Project layout
 
-### Issue: "Video quality poor"
-**Solution:** 
-- Increase `steps` (25-30)
-- Increase `guidance_scale` (7.5-8.5)
-- Use higher resolution source image
-
-## 📝 License
-
-Based on MagicAnimate (Apache 2.0)
+```
+handler.py          # RunPod serverless entry point
+app.py              # FastAPI server with job queue
+inference.py        # MagicAnimate wrapper: preprocessing and generation
+Dockerfile.runpod   # Image for RunPod serverless
+Dockerfile          # Image for the FastAPI server
+build_and_push.sh   # Build and push the RunPod image
 ```
 
----
+## License
 
-## FILE 6: `.dockerignore`
-```
-__pycache__
-*.pyc
-*.pyo
-*.pyd
-.git
-.gitignore
-*.md
-tests/
-.vscode/
-.idea/
-*.ipynb
-outputs/
-```
-
----
-
-# 📦 TÓM TẮT CẤU TRÚC THƯ MỤC HOÀN CHỈNH
-```
-magic-animate-api/
-├── app.py                    ✅ (đã có)
-├── inference.py              ✅ (đã có)
-├── requirements.txt          ✅ (đã có)
-├── Dockerfile               ✅ (đã có)
-├── handler.py               🆕 (CHO RUNPOD)
-├── Dockerfile.runpod        🆕 (CHO RUNPOD)
-├── build_and_push.sh        🆕 (HELPER SCRIPT)
-├── setup_colab.ipynb        🆕 (TEST TRÊN COLAB)
-├── README.md                🆕 (HƯỚNG DẪN)
-└── .dockerignore            🆕 (DOCKER OPTIMIZATION)
+Built on MagicAnimate (Apache 2.0).
